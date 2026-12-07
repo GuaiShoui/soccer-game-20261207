@@ -27,14 +27,18 @@ const CROWD = (() => {
 })();
 
 const confetti = [];
+let confettiSeed = 12345;
 export function celebrate(x, y, team) {
+  // Seeded, so the same celebration renders the same confetti every time.
+  const rng = makeRng(confettiSeed);
+  confettiSeed += 1;
   const colors = team === 'azure' ? ['#0071e3', '#ffffff', '#7dd3fc'] : ['#ff5a3c', '#ffffff', '#ffd60a'];
   for (let i = 0; i < 90; i += 1) {
     confetti.push({
       x, y: y - 20,
-      vx: (Math.random() - 0.5) * 420, vy: -120 - Math.random() * 260,
-      g: 520, life: 1.4 + Math.random() * 0.8, t: 0,
-      c: colors[i % colors.length], s: 3 + Math.random() * 4, rot: Math.random() * Math.PI,
+      vx: (rng() - 0.5) * 420, vy: -120 - rng() * 260,
+      g: 520, life: 1.4 + rng() * 0.8, t: 0,
+      c: colors[i % colors.length], s: 3 + rng() * 4, rot: rng() * Math.PI,
     });
   }
 }

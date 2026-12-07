@@ -1,5 +1,9 @@
 # Pocket Cup
 
+[![make.fun · best-soccer-game-20261207-1600](https://make.fun/badge/best-soccer-game-20261207-1600.svg)](https://make.fun/bounty/best-soccer-game-20261207-1600?utm_source=github&utm_medium=readme&utm_campaign=best-soccer-game-20261207-1600)
+[![rank](https://make.fun/badge/best-soccer-game-20261207-1600/GuaiShoui/soccer-game-20261207/rank.svg)](https://make.fun/bounty/best-soccer-game-20261207-1600/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-soccer-game-20261207-1600)
+[![reward](https://make.fun/badge/best-soccer-game-20261207-1600/GuaiShoui/soccer-game-20261207/reward.svg)](https://make.fun/bounty/best-soccer-game-20261207-1600?utm_source=github&utm_medium=readme&utm_campaign=best-soccer-game-20261207-1600)
+
 A 5-a-side arcade soccer game, built for make.fun's **"Make the best soccer game"** bounty. Two 75-second halves on a striped pitch under day, sunset or night skies. Azure vs Coral, keepers who dive, a crowd that bounces when the net ripples, and a Momentum meter that arms the Thunder Shot.
 
 ## How it plays

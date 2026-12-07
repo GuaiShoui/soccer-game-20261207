@@ -1,187 +1,151 @@
-// Pocket Cup — ball physics: friction, bouncing off the posts, the goal
-// mouth, and players trapping a slow ball. Everything here is pure numbers,
-// so the screenshot scenes can step it headlessly.
-import { BALL, GOAL, PITCH } from './config.js';
-import { clamp, dist } from './random.js';
+// Pocket Cup — ball and player physics. Pure functions over plain data, no DOM,
+// so the same code runs in the browser and in a Node harness.
 
-export function makeBall() {
-  return {
-    x: PITCH.width / 2, y: PITCH.height / 2,
-    vx: 0, vy: 0, z: 0, vz: 0,
-    owner: null, // the player dribbling it, or null when it is loose
-    lastTouch: null,
-    passTarget: null, // the teammate a pass was aimed at; they chase it
-    spin: 0, // lateral curve while the ball flies (set by a moving shooter)
-  };
+import { BALL_R, CROSSBAR_Z, GOAL_HALF, PITCH, PLAYER_R } from './config.js';
+import { clamp } from './random.js';
+
+export function goalCenterY() {
+  return PITCH.y + PITCH.h / 2;
 }
 
-/** Goal mouth for a side: 'left' defends x = margin, 'right' defends the far end. */
-export function goalMouth(side) {
-  const cy = PITCH.height / 2;
-  if (side === 'left') {
-    return { x: PITCH.margin, top: cy - GOAL.height / 2, bottom: cy + GOAL.height / 2, cx: PITCH.margin };
-  }
-  return { x: PITCH.width - PITCH.margin, top: cy - GOAL.height / 2, bottom: cy + GOAL.height / 2, cx: PITCH.width - PITCH.margin };
+/** The x of the goal a team defends: home defends the left goal, away the right. */
+export function defendedGoalX(team) {
+  return team === 0 ? PITCH.x : PITCH.x + PITCH.w;
 }
 
-/** The two posts of a goal mouth, as circles the ball bounces off. */
-export function goalPosts(side) {
-  const m = goalMouth(side);
-  return [
-    { x: m.x, y: m.top, r: 6 },
-    { x: m.x, y: m.bottom, r: 6 },
-  ];
+/** Which way a team attacks in a half: home attacks right in half 1, left in half 2. */
+export function attackDir(team, half) {
+  const homeRight = half === 1;
+  if (team === 0) return homeRight ? 1 : -1;
+  return homeRight ? -1 : 1;
 }
 
-function inMouth(mouth, y) {
-  return y > mouth.top + 2 && y < mouth.bottom - 2;
+/** The goal mouth a team is shooting at in this half. */
+export function goalTarget(team, half) {
+  const dir = attackDir(team, half);
+  return { x: dir > 0 ? PITCH.x + PITCH.w : PITCH.x, y: goalCenterY() };
 }
 
 /**
- * Step the ball one fixed step. Returns 'goal-left' / 'goal-right' when the
- * ball crossed a goal line inside the posts, or null. `onPost` / `onBounce`
- * are called for sounds.
+ * Advance the ball one step. Returns 'left' when it crosses the left goal
+ * line inside the mouth below the bar, 'right' for the right line, else
+ * null. Which team that credits is the caller's job: the teams swap ends
+ * at half time, so the line alone does not name the scorer.
+ * The ball bounces off the touchlines and the posts, and off the goal line
+ * everywhere except inside the mouth below the crossbar.
  */
-export function stepBall(ball, dt, onPost, onBounce) {
-  if (ball.owner) {
-    // Dribbling: the ball rides just ahead of its owner.
-    ball.x = ball.owner.x + Math.cos(ball.owner.facing) * (ball.owner.radius + BALL.radius + 1);
-    ball.y = ball.owner.y + Math.sin(ball.owner.facing) * (ball.owner.radius + BALL.radius + 1);
-    ball.vx = 0;
-    ball.vy = 0;
-    ball.z = 0;
-    return null;
-  }
-  // Curve: a shot struck while its shooter was moving sideways bends.
-  if (ball.spin !== 0) {
-    const speed = Math.hypot(ball.vx, ball.vy) || 1;
-    const nx = -ball.vy / speed;
-    const ny = ball.vx / speed;
-    ball.vx += nx * ball.spin * dt;
-    ball.vy += ny * ball.spin * dt;
-    ball.spin *= 0.985;
-    if (Math.abs(ball.spin) < 4) ball.spin = 0;
-  }
+export function updateBall(ball, dt) {
   ball.x += ball.vx * dt;
   ball.y += ball.vy * dt;
-  const f = Math.pow(BALL.friction, dt * 60);
-  ball.vx *= f;
-  ball.vy *= f;
-  if (Math.hypot(ball.vx, ball.vy) < BALL.stopSpeed) {
-    ball.vx = 0;
-    ball.vy = 0;
-  }
-  // Chip shots arc: z rises and falls, and land back at 0.
+  ball.z += ball.vz * dt;
   if (ball.z > 0 || ball.vz !== 0) {
-    ball.z += ball.vz * dt;
-    ball.vz -= 900 * dt;
+    ball.vz -= 980 * dt;
     if (ball.z <= 0) {
       ball.z = 0;
-      ball.vz = 0;
-      if (onBounce) onBounce();
+      ball.vz = Math.abs(ball.vz) > 90 ? -ball.vz * 0.42 : 0;
     }
   }
-  // Posts: bounce, with a little energy lost.
-  for (const side of ['left', 'right']) {
-    for (const post of goalPosts(side)) {
-      const d = dist(ball.x, ball.y, post.x, post.y);
-      const min = BALL.radius + post.r;
-      if (d < min && d > 0.01) {
-        const nx = (ball.x - post.x) / d;
-        const ny = (ball.y - post.y) / d;
-        ball.x = post.x + nx * min;
-        ball.y = post.y + ny * min;
+  const drag = ball.z === 0 ? 0.55 : 0.12;
+  const damp = Math.max(0, 1 - drag * dt);
+  ball.vx *= damp;
+  ball.vy *= damp;
+  if (Math.abs(ball.vx) < 4) ball.vx = 0;
+  if (Math.abs(ball.vy) < 4) ball.vy = 0;
+
+  const cy = goalCenterY();
+  // The four posts are steel circles; the ball pings off them.
+  for (const px of [PITCH.x, PITCH.x + PITCH.w]) {
+    for (const py of [cy - GOAL_HALF, cy + GOAL_HALF]) {
+      const dx = ball.x - px;
+      const dy = ball.y - py;
+      const d = Math.hypot(dx, dy);
+      if (d < BALL_R + 7 && d > 0.01 && ball.z < CROSSBAR_Z + 8) {
+        const nx = dx / d;
+        const ny = dy / d;
         const dot = ball.vx * nx + ball.vy * ny;
         if (dot < 0) {
           ball.vx -= 2 * dot * nx;
           ball.vy -= 2 * dot * ny;
-          ball.vx *= BALL.postBounce;
-          ball.vy *= BALL.postBounce;
-          ball.spin *= 0.4;
-          if (onPost) onPost();
+          ball.vx *= 0.82;
+          ball.vy *= 0.82;
+          ball.x = px + nx * (BALL_R + 7);
+          ball.y = py + ny * (BALL_R + 7);
         }
       }
     }
   }
-  const left = goalMouth('left');
-  const right = goalMouth('right');
-  const top = PITCH.margin;
-  const bottom = PITCH.height - PITCH.margin;
-  // Goal lines: inside the mouth is a goal, outside it the ball stays in
-  // play off the wall behind the goal (5-a-side boards) — only the touchlines
-  // stop play.
-  if (ball.x - BALL.radius < left.x && inMouth(left, ball.y)) return 'goal-left';
-  if (ball.x + BALL.radius > right.x && inMouth(right, ball.y)) return 'goal-right';
-  if (ball.x - BALL.radius < left.x) {
-    ball.x = left.x + BALL.radius;
-    ball.vx = Math.abs(ball.vx) * 0.55;
-  }
-  if (ball.x + BALL.radius > right.x) {
-    ball.x = right.x - BALL.radius;
-    ball.vx = -Math.abs(ball.vx) * 0.55;
-  }
-  // Touchlines are boards in 5-a-side: the ball bounces and play goes on.
-  if (ball.y - BALL.radius < top) {
-    ball.y = top + BALL.radius;
+
+  if (ball.y < PITCH.y + BALL_R) {
+    ball.y = PITCH.y + BALL_R;
     ball.vy = Math.abs(ball.vy) * 0.55;
   }
-  if (ball.y + BALL.radius > bottom) {
-    ball.y = bottom - BALL.radius;
+  if (ball.y > PITCH.y + PITCH.h - BALL_R) {
+    ball.y = PITCH.y + PITCH.h - BALL_R;
     ball.vy = -Math.abs(ball.vy) * 0.55;
+  }
+  if (ball.x < PITCH.x + BALL_R) {
+    if (Math.abs(ball.y - cy) < GOAL_HALF - 2 && ball.z < CROSSBAR_Z) return 'left';
+    ball.x = PITCH.x + BALL_R;
+    ball.vx = Math.abs(ball.vx) * 0.55;
+  }
+  if (ball.x > PITCH.x + PITCH.w - BALL_R) {
+    if (Math.abs(ball.y - cy) < GOAL_HALF - 2 && ball.z < CROSSBAR_Z) return 'right';
+    ball.x = PITCH.x + PITCH.w - BALL_R;
+    ball.vx = -Math.abs(ball.vx) * 0.55;
   }
   return null;
 }
 
-/** A player close to a loose, slow ball traps it and starts dribbling. */
-export function tryTrap(ball, player) {
-  if (ball.owner || ball.z > 26) return false;
-  const speed = Math.hypot(ball.vx, ball.vy);
-  if (speed > 430) return false;
-  if (dist(ball.x, ball.y, player.x, player.y) > player.radius + BALL.radius + 6) return false;
-  ball.owner = player;
-  ball.lastTouch = player;
-  ball.passTarget = null;
-  return true;
-}
-
-/** Kick a loose or owned ball from `player` toward `angle` at `power`. */
-export function kickBall(ball, player, angle, power, opts = {}) {
-  const p = Math.min(power, BALL.maxSpeed);
-  ball.owner = null;
-  ball.vx = Math.cos(angle) * p;
-  ball.vy = Math.sin(angle) * p;
-  ball.lastTouch = player;
-  ball.passTarget = opts.target || null;
-  ball.spin = opts.curve || 0;
-  if (opts.chip) {
-    ball.z = 1;
-    ball.vz = 340;
+/** Push overlapping players apart so the pack never collapses into one dot. */
+export function separatePlayers(players) {
+  for (let i = 0; i < players.length; i++) {
+    for (let j = i + 1; j < players.length; j++) {
+      const a = players[i];
+      const b = players[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      const min = PLAYER_R * 2 - 2;
+      if (d > 0.01 && d < min) {
+        const push = (min - d) / 2;
+        const nx = dx / d;
+        const ny = dy / d;
+        a.x -= nx * push;
+        a.y -= ny * push;
+        b.x += nx * push;
+        b.y += ny * push;
+      }
+    }
   }
 }
 
-/** Steal: a defender within range knocks a dribbled ball loose. */
-export function tryTackle(ball, defender, rng) {
-  const carrier = ball.owner;
-  if (!carrier || carrier.team === defender.team) return false;
-  if (dist(ball.x, ball.y, defender.x, defender.y) > defender.radius + BALL.radius + 12) return false;
-  if (rng() < 0.62) {
-    const angle = Math.atan2(defender.y - carrier.y, defender.x - carrier.x) + (rng() - 0.5) * 0.9;
-    ball.owner = null;
-    ball.vx = Math.cos(angle) * 240;
-    ball.vy = Math.sin(angle) * 240;
-    ball.lastTouch = defender;
-    return true;
+export function clampToPitch(p) {
+  p.x = clamp(p.x, PITCH.x + PLAYER_R, PITCH.x + PITCH.w - PLAYER_R);
+  p.y = clamp(p.y, PITCH.y + PLAYER_R, PITCH.y + PITCH.h - PLAYER_R);
+}
+
+/**
+ * Drive a player toward a velocity (mx, my), each in -1..1, at up to maxSpeed.
+ * Accelerates smoothly instead of teleporting, so movement reads as running.
+ */
+export function drivePlayer(p, mx, my, maxSpeed, dt) {
+  const len = Math.hypot(mx, my);
+  let vx = 0;
+  let vy = 0;
+  if (len > 0.01) {
+    const s = Math.min(1, len);
+    vx = (mx / len) * maxSpeed * s;
+    vy = (my / len) * maxSpeed * s;
   }
-  return false;
-}
-
-export function ballSpeed(ball) {
-  return Math.hypot(ball.vx, ball.vy);
-}
-
-export function clampToPitch(x, y, radius) {
-  return {
-    x: clamp(x, PITCH.margin + radius, PITCH.width - PITCH.margin - radius),
-    y: clamp(y, PITCH.margin + radius, PITCH.height - PITCH.margin - radius),
-  };
+  const k = Math.min(1, 9 * dt);
+  p.vx += (vx - p.vx) * k;
+  p.vy += (vy - p.vy) * k;
+  p.x += p.vx * dt;
+  p.y += p.vy * dt;
+  const sp = Math.hypot(p.vx, p.vy);
+  if (sp > 12) {
+    p.dirX = p.vx / sp;
+    p.dirY = p.vy / sp;
+  }
+  clampToPitch(p);
 }

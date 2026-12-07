@@ -1,8 +1,10 @@
-// Pocket Cup — a tiny seeded random generator (mulberry32) so a match, and
-// every screenshot scene, replays exactly the same way from one seed.
+// Pocket Cup — a small seeded RNG and the geometry helpers every module shares.
+// One seeded stream drives kickoff variation, keeper guesses and confetti, so a
+// seed always renders the same scene.
+
 export function makeRng(seed) {
   let a = seed >>> 0;
-  return function random() {
+  return function next() {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
@@ -11,24 +13,20 @@ export function makeRng(seed) {
   };
 }
 
-/** Pick one of `items` with the seeded generator. */
-export function pick(rng, items) {
-  return items[Math.floor(rng() * items.length)];
+export function range(rng, lo, hi) {
+  return lo + rng() * (hi - lo);
 }
 
-/** A value in [min, max) from the seeded generator. */
-export function range(rng, min, max) {
-  return min + rng() * (max - min);
+export function pick(rng, arr) {
+  return arr[Math.floor(rng() * arr.length)];
 }
 
-export function clamp(value, min, max) {
-  return value < min ? min : value > max ? max : value;
+export function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
 export function dist(ax, ay, bx, by) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  return Math.sqrt(dx * dx + dy * dy);
+  return Math.hypot(ax - bx, ay - by);
 }
 
 export function angleTo(ax, ay, bx, by) {

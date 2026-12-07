@@ -1,135 +1,102 @@
-// Pocket Cup — boot, the fixed-step loop, sounds for match events, and the
-// screenshot mode (?shot=start|play|goal|end&seed=N) that stages one frame
-// of the real game for the camera.
-import { PITCH, STEP } from './config.js';
-import { Input } from './input.js';
-import { SoundBank } from './audio.js';
-import { createWorld, stepWorld } from './world.js';
-import { draw, celebrate } from './render.js';
-import { stageShot } from './shots.js';
+// Pocket Cup — browser entry point. Wires input, sound and the render loop to
+// the match, and renders staged scenes when the URL asks for a screenshot.
+
+import { CANVAS_H, CANVAS_W } from './config.js';
+import { createMatch, setTactic, startKickoff, stepMatch } from './world.js';
+import { applyShot } from './shots.js';
+import { draw } from './render.js';
+import { InputHandler } from './input.js';
+import { SoundKit } from './audio.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-
-const params = new URLSearchParams(window.location.search);
-const seed = Number(params.get('seed') || '1') || 1;
+const params = new URLSearchParams(location.search);
 const shot = params.get('shot');
-const weatherParam = params.get('weather');
-const weather = weatherParam === 'dusk' || weatherParam === 'night' ? weatherParam : 'day';
+const seed = Number(params.get('seed') ?? '20261207') || 20261207;
+const weather = params.get('weather') ?? 'day';
 
-const world = createWorld(seed, weather);
-world.weatherPick = weather;
-// A handle for the screenshot tooling (and anyone poking at the game).
-window.__world = world;
-const input = new Input(canvas, PITCH.width, PITCH.height);
-const sounds = new SoundBank();
+const sounds = new SoundKit();
+const input = new InputHandler(canvas, () => sounds.ensure());
 
-function fitCanvas() {
-  const scale = Math.min(window.innerWidth / PITCH.width, window.innerHeight / PITCH.height);
-  canvas.style.width = `${Math.floor(PITCH.width * scale)}px`;
-  canvas.style.height = `${Math.floor(PITCH.height * scale)}px`;
-}
-window.addEventListener('resize', fitCanvas);
-fitCanvas();
-
-function unlockAudio() {
-  sounds.unlock();
-}
-window.addEventListener('pointerdown', unlockAudio);
-window.addEventListener('keydown', unlockAudio);
-
-function playEvent(event) {
-  switch (event.type) {
-    case 'shot':
-    case 'chip':
-      sounds.kick(0.6);
-      break;
-    case 'thunder':
-      sounds.kick(1);
-      sounds.noise(0.3, 0.3, 2400);
-      break;
-    case 'pass':
-      sounds.pass();
-      break;
-    case 'tackle':
-    case 'bounce':
-      sounds.bounce();
-      break;
-    case 'post':
-      sounds.post();
-      break;
-    case 'goal':
-      sounds.cheer();
-      celebrate(world.ball.x, world.ball.y, event.team);
-      break;
-    case 'whistle':
-      sounds.whistle();
-      break;
-    case 'whistle-long':
-      sounds.whistle(true);
-      break;
-    case 'power':
-      sounds.powerReady();
-      break;
-    default:
-      break;
-  }
-}
-
-function drainEvents() {
-  for (const event of world.events) playEvent(event);
-  world.events.length = 0;
-}
-
-function describePhase() {
-  const map = {
-    title: 'Pocket Cup. Press Enter to kick off.',
-    play: `Playing. Azure ${world.score.azure}, Coral ${world.score.coral}.`,
-    goal: world.banner ? world.banner.sub : 'Goal!',
-    halftime: 'Half time. Choose a tactic, then press Enter.',
-    fulltime: `Full time. Azure ${world.score.azure}, Coral ${world.score.coral}. Press R to play again.`,
-  };
-  return map[world.phase] || '';
-}
-
-let lastPhase = world.phase;
-function announce() {
-  if (world.phase !== lastPhase) {
-    lastPhase = world.phase;
-    statusEl.textContent = describePhase();
-  }
-}
-
+let state = createMatch(seed, { weather });
 if (shot) {
-  // Screenshot mode: stage one deterministic frame and hold it.
-  const fakeInput = input;
-  stageShot(shot, world, fakeInput, stepWorld);
-  drainEvents();
-  // Let confetti and the banner settle for a few rendered frames.
-  for (let i = 0; i < 40; i += 1) draw(ctx, world, 12 + i / 60);
-  announce();
-  window.__ready = true;
+  applyShot(state, shot, weather);
 } else {
-  let last = performance.now();
-  let acc = 0;
-  let time = 0;
-  statusEl.textContent = describePhase();
-  function frame(now) {
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    time += dt;
-    acc += dt;
-    while (acc >= STEP) {
-      stepWorld(world, STEP, input);
-      if (input.hit('m')) sounds.toggleMute();
-      input.endFrame();
-      acc -= STEP;
-    }
-    drainEvents();
-    announce();
-    draw(ctx, world, time);
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
+  // A fresh match every visit for interactive play.
+  state = createMatch(Math.floor(Math.random() * 1e9), { weather });
 }
+
+function playSound(name) {
+  if (name === 'kick') sounds.kick();
+  else if (name === 'thud') sounds.thud();
+  else if (name === 'click') sounds.click();
+  else if (name === 'whistle') sounds.whistle(1);
+  else if (name === 'goal') {
+    sounds.cheer();
+    sounds.whistle(2);
+  } else if (name === 'thunder') sounds.thunder();
+  else if (name === 'parry') sounds.parry();
+}
+
+/** Translate the raw keys and clicks into one frame of match intents. */
+function buildIntent() {
+  const axis = input.axis();
+  let tactic = null;
+  if (input.justPressed('Digit1')) tactic = 'attack';
+  else if (input.justPressed('Digit2')) tactic = 'balanced';
+  else if (input.justPressed('Digit3')) tactic = 'defend';
+  return {
+    mx: axis.x,
+    my: axis.y,
+    sprint: input.isDown('ShiftLeft') || input.isDown('ShiftRight'),
+    chargeHeld: input.isDown('Space'),
+    passPressed: input.justPressed('KeyX'),
+    chipPressed: input.justPressed('KeyC'),
+    switchPressed: input.justPressed('KeyQ'),
+    mouseClick: input.takeClick(),
+    tactic,
+    confirm: input.justPressed('Enter'),
+    restart: input.justPressed('KeyR'),
+    mute: input.justPressed('KeyM'),
+  };
+}
+
+function handleMetaKeys(intent) {
+  if (intent.mute) {
+    sounds.muted = !sounds.muted;
+    if (!sounds.muted) sounds.ensure();
+  }
+  if (state.phase === 'title') {
+    if (intent.tactic) {
+      state.weather = intent.tactic === 'attack' ? 'day' : intent.tactic === 'balanced' ? 'dusk' : 'night';
+      sounds.click();
+    }
+    if (intent.confirm || input.isDown('Space')) {
+      startKickoff(state, 0);
+      state.phase = 'play';
+      state.message = 'KICK OFF';
+      state.messageTimer = 1.6;
+      playSound('whistle');
+    }
+  } else if (state.phase === 'fulltime' && intent.restart) {
+    state = createMatch(Math.floor(Math.random() * 1e9), { weather: state.weather });
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - last) / 1000, 1 / 30);
+  last = now;
+  const intent = buildIntent();
+  if (!shot) {
+    handleMetaKeys(intent);
+    if (state.phase === 'play' || state.phase === 'goal' || state.phase === 'halftime') {
+      stepMatch(state, intent, dt);
+    }
+    for (const name of state.sfx.splice(0)) playSound(name);
+  }
+  draw(state, ctx);
+}
+
+requestAnimationFrame(frame);

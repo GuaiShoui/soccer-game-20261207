@@ -1,476 +1,555 @@
-// Pocket Cup — the match itself: kickoff, halves, goals, the clock, the
-// momentum meter, halftime tactics and the full-time whistle. Physics lives
-// in physics.js, brains in ai.js; this file only runs the match.
-import { HALF_MINUTES, HALF_SECONDS, PITCH, PLAYER, TEAMS } from './config.js';
-import { clamp, dist, angleTo } from './random.js';
-import { makeRng, range } from './random.js';
-import { kickBall, makeBall, stepBall, tryTackle, tryTrap } from './physics.js';
-import { homeSpot, updateAI } from './ai.js';
+// Pocket Cup — the match itself. Creates the state, steps it one frame at a
+// time, and owns scoring, momentum, tackles, keeper parries and the clock.
+// No DOM here: the browser loop and the Node harness both drive stepMatch.
 
-const NAMES = {
-  azure: ['Kai', 'Milo', 'Ren', 'Theo', 'Jules'],
-  coral: ['Ash', 'Bram', 'Cleo', 'Dax', 'Finn'],
-};
-const SLOTS = ['GK', 'DF1', 'DF2', 'FW1', 'FW2'];
+import {
+  BALL_R, CANVAS_H, CANVAS_W, GOAL_HALF, HALF_SECONDS, MOMENTUM_INTERCEPT,
+  MOMENTUM_PASS, MOMENTUM_TACKLE, PITCH, PLAYER_R, TACTICS,
+} from './config.js';
+import { clamp, dist, makeRng, pick, range } from './random.js';
+import {
+  attackDir, defendedGoalX, drivePlayer, goalCenterY, goalTarget,
+  separatePlayers, updateBall,
+} from './physics.js';
+import { decideAi, formationAnchor } from './ai.js';
 
-export function createWorld(seed = 1, weather = 'day') {
+// Formation spots as fractions from a team's own goal line.
+const ROLES = [
+  { role: 'GK', num: 1, fx: 0.05, fy: 0.5 },
+  { role: 'DF', num: 2, fx: 0.24, fy: 0.72 },
+  { role: 'MF', num: 4, fx: 0.45, fy: 0.3 },
+  { role: 'FW', num: 7, fx: 0.66, fy: 0.62 },
+  { role: 'FW', num: 9, fx: 0.62, fy: 0.22 },
+];
+
+const CONFETTI_COLORS = ['#ffd166', '#ef476f', '#06d6a0', '#118ab2', '#ff9f1c', '#f4f6ff'];
+
+export function sfx(state, name) {
+  state.sfx.push(name);
+}
+
+export function createMatch(seed, opts = {}) {
   const rng = makeRng(seed);
   const players = [];
-  for (const team of ['azure', 'coral']) {
-    for (let i = 0; i < 5; i += 1) {
+  for (let team = 0; team < 2; team++) {
+    for (let i = 0; i < 5; i++) {
+      const r = ROLES[i];
       players.push({
-        id: `${team}-${i}`,
-        team,
-        slot: SLOTS[i],
-        role: SLOTS[i] === 'GK' ? 'GK' : SLOTS[i].startsWith('DF') ? 'DF' : 'FW',
-        number: i + 1,
-        name: NAMES[team][i],
-        x: PITCH.width / 2, y: PITCH.height / 2,
-        vx: 0, vy: 0,
-        facing: team === 'azure' ? 0 : Math.PI,
-        radius: PLAYER.radius,
-        stamina: PLAYER.staminaMax,
-        sprinting: false,
-        moving: false,
-        controlled: false,
-        tackleCd: 0,
-        shootCd: 0,
-        skin: TEAMS[team].skin[Math.floor(rng() * 3)],
+        id: team * 5 + i, team, role: r.role, num: r.num,
+        x: 0, y: 0, vx: 0, vy: 0,
+        dirX: team === 0 ? 1 : -1, dirY: 0,
+        stamina: 100, fx: r.fx, fy: r.fy,
+        pressure: 0, distributeTimer: 0, aiCooldown: 0, sprinting: false,
       });
     }
   }
-  const world = {
-    seed, rng, weather,
-    phase: 'title', // title | play | goal | halftime | fulltime
-    phaseT: 0,
-    half: 1,
-    clock: 0,
-    score: { azure: 0, coral: 0 },
-    shots: { azure: 0, coral: 0 },
-    passes: { azure: 0, completed: 0 },
-    tackles: { azure: 0 },
-    players,
-    ball: makeBall(),
-    attackDir: { azure: 1, coral: -1 },
-    tactics: { azure: 'balanced', coral: 'balanced' },
-    momentum: 0,
-    powerReady: false,
-    controlled: null,
-    events: [],
-    banner: null,
-    scorer: null,
-    shotCharge: 0,
-    charging: false,
-    looseTimer: 0,
-    kickoffFreeze: 0,
-    shake: 0,
-    winner: null,
-    weatherPick: weather,
+  const state = {
+    seed, rng, weather: opts.weather ?? 'day',
+    phase: 'title', half: 1, clock: 0,
+    score: { home: 0, away: 0 },
+    tactic: 'balanced', awayTactic: 'balanced',
+    momentum: 0, thunderArmed: false,
+    ball: { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, owner: null, lastTouch: 0 },
+    players, controlledId: 3,
+    time: 0, shake: 0, flash: 0, crowdExcite: 0.12,
+    goalTimer: 0, halftimeTimer: 0, message: '', messageTimer: 0,
+    shotCharge: 0, charging: false, passFlight: null,
+    autoPlay: opts.autoPlay ?? false,
+    stats: { shots: 0, passes: 0, tackles: 0, interceptions: 0, parries: 0, shotsByTeam: [0, 0] },
+    lastScorer: null, sfx: [], confetti: [], crowd: [],
   };
-  resetPositions(world, 'azure');
-  return world;
+  for (let i = 0; i < 320; i++) {
+    state.crowd.push({
+      x: range(rng, 8, CANVAS_W - 8),
+      y: rng() < 0.5 ? range(rng, 14, 62) : range(rng, 652, 706),
+      c: pick(rng, ['#f4f6ff', '#ffd166', '#ef476f', '#06d6a0', '#118ab2', '#ff9f1c']),
+      ph: range(rng, 0, 6.28),
+    });
+  }
+  startKickoff(state, 0);
+  return state;
 }
 
-/** Put everyone on their formation spots and give `team` the kickoff. */
-export function resetPositions(world, kickingTeam) {
-  for (const p of world.players) {
-    const spot = homeSpot(p, world.attackDir[p.team], world.tactics[p.team]);
-    p.x = spot.x;
-    p.y = spot.y;
+/** Put both teams on their spots and give the kickoff team the ball. */
+export function startKickoff(state, team) {
+  for (const p of state.players) {
+    const a = formationAnchor(state, p);
+    p.x = a.x;
+    p.y = a.y;
     p.vx = 0;
     p.vy = 0;
-    p.facing = world.attackDir[p.team] === 1 ? 0 : Math.PI;
-    p.controlled = false;
-    p.stamina = PLAYER.staminaMax;
+    p.dirX = attackDir(p.team, state.half);
+    p.dirY = 0;
+    p.pressure = 0;
   }
-  const kicker = world.players.find((p) => p.team === kickingTeam && p.slot === 'FW1');
-  world.ball = makeBall();
-  world.ball.owner = kicker;
-  world.ball.lastTouch = kicker;
-  world.controlled = null;
-  if (kickingTeam === 'azure') setControlled(world, kicker);
-  else setControlled(world, nearestAzureOutfield(world));
-  world.kickoffFreeze = 0.9;
+  const kicker = state.players[team * 5 + 3];
+  const ball = state.ball;
+  ball.x = PITCH.x + PITCH.w / 2;
+  ball.y = goalCenterY();
+  ball.z = 0;
+  ball.vx = 0;
+  ball.vy = 0;
+  ball.vz = 0;
+  ball.owner = kicker;
+  ball.lastTouch = team;
+  state.passFlight = null;
+  state.charging = false;
+  state.shotCharge = 0;
+  state.controlledId = 3;
 }
 
-export function nearestAzureOutfield(world) {
+export function setTactic(state, key) {
+  if (!TACTICS[key]) return;
+  state.tactic = key;
+  state.awayTactic = key === 'attack' ? 'defend' : key === 'defend' ? 'attack' : 'balanced';
+  sfx(state, 'click');
+}
+
+export function startSecondHalf(state) {
+  state.half = 2;
+  state.clock = 0;
+  startKickoff(state, 1);
+  state.phase = 'play';
+  state.message = 'SECOND HALF';
+  state.messageTimer = 2.2;
+  sfx(state, 'whistle');
+}
+
+function burstConfetti(state, x, y) {
+  for (let i = 0; i < 90; i++) {
+    state.confetti.push({
+      x: x + range(state.rng, -30, 30),
+      y: y + range(state.rng, -20, 20),
+      vx: range(state.rng, -160, 160),
+      vy: range(state.rng, -320, -60),
+      rot: range(state.rng, 0, 6.28),
+      vr: range(state.rng, -9, 9),
+      c: pick(state.rng, CONFETTI_COLORS),
+      size: range(state.rng, 5, 10),
+      life: range(state.rng, 1.6, 2.6),
+    });
+  }
+}
+
+function updateConfetti(state, dt) {
+  for (const c of state.confetti) {
+    c.vy += 300 * dt;
+    c.x += c.vx * dt;
+    c.y += c.vy * dt;
+    c.rot += c.vr * dt;
+    c.life -= dt;
+  }
+  state.confetti = state.confetti.filter((c) => c.life > 0 && c.y < CANVAS_H + 20);
+}
+
+function addMomentum(state, amount) {
+  if (state.thunderArmed) return;
+  state.momentum = Math.min(100, state.momentum + amount);
+  state.thunderArmed = state.momentum >= 100;
+}
+
+/** Hand the ball to a player, settling pass and interception bonuses. */
+function gainPossession(state, p) {
+  const ball = state.ball;
+  const flight = state.passFlight;
+  if (flight) {
+    if (p.team === flight.team) {
+      if (p.id === flight.targetId && p.team === 0) addMomentum(state, MOMENTUM_PASS);
+    } else if (p.team === 0) {
+      addMomentum(state, MOMENTUM_INTERCEPT);
+      state.stats.interceptions++;
+    }
+    state.passFlight = null;
+  }
+  ball.owner = p;
+  ball.lastTouch = p.team;
+  ball.vx = 0;
+  ball.vy = 0;
+  ball.vz = 0;
+  ball.z = 0;
+  if (p.team === 0) state.controlledId = p.id;
+  else {
+    // The human loses the ball: hand them the nearest home outfielder.
+    let best = null;
+    let bestD = 1e9;
+    for (const q of state.players) {
+      if (q.team !== 0 || q.role === 'GK') continue;
+      const d = dist(q.x, q.y, ball.x, ball.y);
+      if (d < bestD) {
+        bestD = d;
+        best = q;
+      }
+    }
+    if (best) state.controlledId = best.id;
+  }
+}
+
+function cycleControlled(state) {
+  const home = state.players
+    .filter((p) => p.team === 0 && p.role !== 'GK')
+    .sort((a, b) => dist(a.x, a.y, state.ball.x, state.ball.y) - dist(b.x, b.y, state.ball.x, state.ball.y));
+  if (home.length === 0) return;
+  const idx = home.findIndex((p) => p.id === state.controlledId);
+  state.controlledId = home[(idx + 1) % home.length].id;
+  sfx(state, 'click');
+}
+
+export function doShoot(state, p, power, aim) {
+  const ball = state.ball;
+  if (ball.owner !== p) return false;
+  const target = goalTarget(p.team, state.half);
+  const rng = state.rng;
+  const aimY = aim?.y ?? target.y + (rng() - 0.5) * GOAL_HALF * 1.5;
+  const aimX = aim?.x ?? target.x;
+  const dx = aimX - p.x;
+  const dy = aimY - p.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const thunder = state.thunderArmed && power >= 0.95 && p.team === 0;
+  const speed = thunder ? 980 : 440 + power * 380;
+  // A shot on the run bends across the keeper.
+  const runSpeed = Math.hypot(p.vx, p.vy);
+  const curve = clamp(runSpeed / 300, 0, 1) * (rng() - 0.5) * 260;
+  const nx = -dy / d;
+  const ny = dx / d;
+  ball.owner = null;
+  ball.vx = (dx / d) * speed + nx * curve;
+  ball.vy = (dy / d) * speed + ny * curve;
+  ball.vz = thunder ? 30 : 110 + power * 170;
+  ball.lastTouch = p.team;
+  state.passFlight = null;
+  state.stats.shots++;
+  state.stats.shotsByTeam[p.team]++;
+  if (thunder) {
+    state.momentum = 0;
+    state.thunderArmed = false;
+    state.shake = 15;
+    state.flash = 0.45;
+    sfx(state, 'thunder');
+  } else {
+    sfx(state, 'kick');
+  }
+  return true;
+}
+
+function passToPoint(state, p, tx, ty) {
+  const ball = state.ball;
+  const dx = tx - ball.x;
+  const dy = ty - ball.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const speed = clamp(d * 2.4, 280, 480);
+  ball.owner = null;
+  ball.vx = (dx / d) * speed;
+  ball.vy = (dy / d) * speed;
+  ball.vz = 55;
+  ball.lastTouch = p.team;
+  state.passFlight = null;
+  state.stats.passes++;
+  sfx(state, 'kick');
+  return true;
+}
+
+export function doPass(state, p, tx, ty) {
+  const ball = state.ball;
+  if (ball.owner !== p) return false;
+  let target = null;
+  if (tx !== undefined && ty !== undefined) {
+    let bestD = 1e9;
+    for (const q of state.players) {
+      if (q.team !== p.team || q === p) continue;
+      const d = dist(tx, ty, q.x, q.y);
+      if (d < bestD) {
+        bestD = d;
+        target = q;
+      }
+    }
+    if (!target || bestD > 320) return passToPoint(state, p, tx, ty);
+  } else {
+    const dir = attackDir(p.team, state.half);
+    let bestScore = -1e9;
+    for (const q of state.players) {
+      if (q.team !== p.team || q === p) continue;
+      const ahead = (q.x - p.x) * dir;
+      const d = dist(p.x, p.y, q.x, q.y);
+      const score = ahead * 1.4 - d * 0.55 + (q.role === 'FW' ? 25 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        target = q;
+      }
+    }
+  }
+  if (!target) return false;
+  const lead = 0.28;
+  const px = target.x + target.vx * lead;
+  const py = target.y + target.vy * lead;
+  const dx = px - ball.x;
+  const dy = py - ball.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const speed = clamp(d * 2.6, 300, 520);
+  ball.owner = null;
+  ball.vx = (dx / d) * speed;
+  ball.vy = (dy / d) * speed;
+  ball.vz = 55;
+  ball.lastTouch = p.team;
+  state.passFlight = { team: p.team, targetId: target.id };
+  state.stats.passes++;
+  sfx(state, 'kick');
+  return true;
+}
+
+/** A lobbed chip: high over a rushing keeper, dropping toward the goal. */
+export function doChip(state, p) {
+  const ball = state.ball;
+  if (ball.owner !== p) return false;
+  const target = goalTarget(p.team, state.half);
+  const dx = target.x - p.x;
+  const dy = target.y - p.y;
+  const d = Math.hypot(dx, dy) || 1;
+  ball.owner = null;
+  ball.vx = (dx / d) * 360;
+  ball.vy = (dy / d) * 360;
+  ball.vz = 430;
+  ball.lastTouch = p.team;
+  state.passFlight = null;
+  state.stats.shots++;
+  state.stats.shotsByTeam[p.team]++;
+  sfx(state, 'kick');
+  return true;
+}
+
+/** A keeper meets a fierce shot and palms it away to the corners. */
+function parryBall(state, keeper) {
+  const ball = state.ball;
+  ball.vx = -ball.vx * 0.5 + (keeper.team === 0 ? 130 : -130);
+  ball.vy = (state.rng() - 0.5) * 520;
+  ball.vz = 200 + state.rng() * 140;
+  ball.owner = null;
+  state.passFlight = null;
+  state.crowdExcite = Math.max(state.crowdExcite, 0.55);
+  state.stats.parries++;
+  sfx(state, 'parry');
+}
+
+/** Resolve a free ball: goals, keeper parries, then the nearest trap. */
+function resolveBall(state, dt) {
+  const ball = state.ball;
+  if (ball.owner) {
+    ball.x = ball.owner.x + ball.owner.dirX * 18;
+    ball.y = ball.owner.y + ball.owner.dirY * 18;
+    ball.z = 0;
+    ball.vx = 0;
+    ball.vy = 0;
+    ball.vz = 0;
+    return;
+  }
+  const line = updateBall(ball, dt);
+  if (line) {
+    // The teams swap ends at half time: the scorer is whoever attacks the
+    // line the ball crossed in this half.
+    const dir = line === 'right' ? 1 : -1;
+    const scoringTeam = attackDir(0, state.half) === dir ? 0 : 1;
+    onGoal(state, scoringTeam);
+    return;
+  }
+  for (const p of state.players) {
+    if (p.role !== 'GK') continue;
+    const speed = Math.hypot(ball.vx, ball.vy);
+    const toward = (p.team === 0 && ball.vx < 0) || (p.team === 1 && ball.vx > 0);
+    if (speed > 380 && toward && dist(ball.x, ball.y, p.x, p.y) < 46 && ball.z < 90) {
+      parryBall(state, p);
+      return;
+    }
+  }
   let best = null;
-  let bestD = Infinity;
-  for (const p of world.players) {
-    if (p.team !== 'azure' || p.role === 'GK') continue;
-    const d = dist(p.x, p.y, world.ball.x, world.ball.y);
+  let bestD = 1e9;
+  for (const p of state.players) {
+    const d = dist(ball.x, ball.y, p.x, p.y);
     if (d < bestD) {
       bestD = d;
       best = p;
     }
   }
-  return best;
-}
-
-export function setControlled(world, player) {
-  if (world.controlled) world.controlled.controlled = false;
-  world.controlled = player;
-  if (player) player.controlled = true;
-}
-
-function opponentGoal(world, team) {
-  const dir = world.attackDir[team];
-  return {
-    x: dir === 1 ? PITCH.width - PITCH.margin : PITCH.margin,
-    y: PITCH.height / 2,
-  };
-}
-
-function bestPassTarget(world, passer, tx, ty) {
-  let best = null;
-  let bestScore = -Infinity;
-  for (const p of world.players) {
-    if (p.team !== passer.team || p === passer || p.role === 'GK') continue;
-    const d = dist(p.x, p.y, passer.x, passer.y);
-    if (d < 30) continue;
-    const ang = angleTo(passer.x, passer.y, p.x, p.y);
-    const want = Math.atan2(ty - passer.y, tx - passer.x);
-    let diff = Math.abs(ang - want);
-    if (diff > Math.PI) diff = 2 * Math.PI - diff;
-    const ahead = (p.x - world.ball.x) * world.attackDir[passer.team];
-    const score = -diff * 160 + ahead * 0.5 - d * 0.2;
-    if (score > bestScore) {
-      bestScore = score;
-      best = p;
-    }
-  }
-  return best;
-}
-
-function doPass(world, passer, tx, ty) {
-  const target = bestPassTarget(world, passer, tx, ty);
-  if (!target) return false;
-  const ang = angleTo(passer.x, passer.y, target.x, target.y);
-  const d = dist(passer.x, passer.y, target.x, target.y);
-  kickBall(world.ball, passer, ang, Math.min(560, 300 + d * 0.9), { target });
-  world.passes[passer.team] += 1;
-  world.events.push({ type: 'pass', by: passer, to: target });
-  return true;
-}
-
-function doShoot(world, shooter, charge, chip, thunder) {
-  const goal = opponentGoal(world, shooter.team);
-  let aim = angleTo(shooter.x, shooter.y, goal.x, goal.y);
-  // Aim with the movement keys: up/down nudges the shot to a corner.
-  const mv = world.lastMove || { x: 0, y: 0 };
-  aim += mv.y * 0.22;
-  const dGoal = dist(shooter.x, shooter.y, goal.x, goal.y);
-  const err = range(world.rng, -0.1, 0.1) * (chip ? 1.7 : 1) * (thunder ? 0.5 : 1);
-  let power;
-  if (thunder) power = 980;
-  else if (chip) power = 470;
-  else power = 540 + charge * 360 + (1 - dGoal / 460) * 120;
-  // Curve: a shooter running sideways bends the ball.
-  const curve = mv.y * 160 * charge;
-  kickBall(world.ball, shooter, aim + err, power, { curve, chip });
-  world.shots[shooter.team] += 1;
-  world.events.push({ type: chip ? 'chip' : thunder ? 'thunder' : 'shot', by: shooter });
-}
-
-function humanThink(world, dt, input) {
-  const p = world.controlled;
-  if (!p) return;
-  const mv = input.moveVector();
-  world.lastMove = mv;
-  const sprinting = input.down('shift') && p.stamina > 1 && (mv.x !== 0 || mv.y !== 0);
-  p.sprinting = sprinting;
-  const speed = sprinting ? PLAYER.sprintSpeed : PLAYER.maxSpeed;
-  p.x += mv.x * speed * dt;
-  p.y += mv.y * speed * dt;
-  const clamped = { x: clamp(p.x, PITCH.margin + p.radius, PITCH.width - PITCH.margin - p.radius), y: clamp(p.y, PITCH.margin + p.radius, PITCH.height - PITCH.margin - p.radius) };
-  p.x = clamped.x;
-  p.y = clamped.y;
-  p.moving = mv.x !== 0 || mv.y !== 0;
-  if (p.moving) p.facing = Math.atan2(mv.y, mv.x);
-  if (world.kickoffFreeze > 0) return;
-
-  // Switch control.
-  if (input.hit('q', 'tab')) {
-    const next = nearestAzureOutfield(world);
-    if (next && next !== p) setControlled(world, next);
-  }
-  const ball = world.ball;
-  if (ball.owner === p) {
-    // Charge a shot with Space; release to shoot, or hold to full and it
-    // fires on its own — a full charge with a full meter is a Thunder Shot.
-    if (input.down(' ')) {
-      world.charging = true;
-      world.shotCharge = Math.min(1, world.shotCharge + dt / 0.9);
-      if (world.shotCharge >= 1) {
-        const thunder = world.powerReady;
-        doShoot(world, p, 1, false, thunder);
-        if (thunder) {
-          world.momentum = 0;
-          world.powerReady = false;
-          world.shake = 0.45;
-        }
-        world.charging = false;
-        world.shotCharge = 0;
-      }
-    } else if (world.charging) {
-      const thunder = world.powerReady && world.shotCharge > 0.85;
-      doShoot(world, p, world.shotCharge, false, thunder);
-      if (thunder) {
-        world.momentum = 0;
-        world.powerReady = false;
-        world.shake = 0.45;
-      }
-      world.charging = false;
-      world.shotCharge = 0;
-    }
-    if (input.hit('x')) doPass(world, p, p.x + Math.cos(p.facing) * 120, p.y + Math.sin(p.facing) * 120);
-    if (input.hit('c')) doShoot(world, p, 0.4, true, false);
-    if (input.mouse.clicked) {
-      const rect = input.mouse;
-      const gx = opponentGoal(world, 'azure').x;
-      const nearGoal = Math.abs(rect.clickX - gx) < 130 && Math.abs(rect.clickY - PITCH.height / 2) < 120;
-      if (nearGoal) doShoot(world, p, 0.7, false, false);
-      else doPass(world, p, rect.clickX, rect.clickY);
-    }
-  } else if (ball.owner === null) {
-    // Lost the ball mid-charge: the charge is gone.
-    world.charging = false;
-    world.shotCharge = 0;
-    const prevTouch = ball.lastTouch;
-    if (tryTrap(ball, p)) {
-      if (prevTouch && prevTouch.team === 'azure' && prevTouch !== p) {
-        world.passes.completed += 1;
-        world.momentum = Math.min(100, world.momentum + 12);
-      }
-      world.events.push({ type: 'trap', by: p });
-      setControlled(world, p);
-    }
-  } else if (ball.owner.team !== 'azure') {
-    // Defending: get close and the tackle fires on its own, on a cooldown.
-    p.tackleCd -= dt;
-    if (p.tackleCd <= 0) {
-      if (tryTackle(ball, p, world.rng)) {
-        world.tackles.azure += 1;
-        world.events.push({ type: 'tackle', by: p });
-        world.momentum = Math.min(100, world.momentum + 10);
-        p.tackleCd = 0.6;
-        setControlled(world, p);
-      } else {
-        p.tackleCd = 0.4;
-      }
-    }
+  const speed = Math.hypot(ball.vx, ball.vy);
+  if (best && bestD < PLAYER_R + BALL_R + 5 && ball.z < 34 && (speed < 620 || best.role === 'GK')) {
+    gainPossession(state, best);
   }
 }
 
-function goalScored(world, side) {
-  // 'goal-left' means the ball went in the left goal: Coral scores.
-  const scorerTeam = side === 'goal-left' ? 'coral' : 'azure';
-  const conceding = scorerTeam === 'azure' ? 'coral' : 'azure';
-  world.score[scorerTeam] += 1;
-  const scorer = world.ball.lastTouch;
-  world.scorer = scorer && scorer.team === scorerTeam ? scorer : null;
-  world.banner = { text: 'GOAL!', sub: world.scorer ? `${world.scorer.name} scores for ${TEAMS[scorerTeam].name}` : `${TEAMS[scorerTeam].name} scores!`, team: scorerTeam };
-  world.phase = 'goal';
-  world.phaseT = 0;
-  world.events.push({ type: 'goal', team: scorerTeam });
-  world._kickoffTeam = conceding;
+function onGoal(state, scoringTeam) {
+  if (scoringTeam === 0) state.score.home++;
+  else state.score.away++;
+  state.lastScorer = scoringTeam;
+  state.phase = 'goal';
+  state.goalTimer = 2.8;
+  state.message = 'GOAL!';
+  state.messageTimer = 2.8;
+  state.crowdExcite = 1;
+  const gx = scoringTeam === 0 ? PITCH.x + PITCH.w : PITCH.x;
+  burstConfetti(state, gx, goalCenterY());
+  sfx(state, 'goal');
 }
 
-function endHalf(world) {
-  if (world.half === 1) {
-    world.phase = 'halftime';
-    world.phaseT = 0;
-    world.events.push({ type: 'whistle' });
-  } else {
-    world.phase = 'fulltime';
-    world.phaseT = 0;
-    world.winner = world.score.azure > world.score.coral ? 'azure' : world.score.coral > world.score.azure ? 'coral' : 'draw';
-    world.events.push({ type: 'whistle-long' });
-  }
-}
-
-export function startSecondHalf(world) {
-  world.attackDir.azure = -1;
-  world.attackDir.coral = 1;
-  world.half = 2;
-  world.clock = 0;
-  resetPositions(world, world.score.azure >= world.score.coral ? 'coral' : 'azure');
-  world.phase = 'play';
-  world.phaseT = 0;
-  world.events.push({ type: 'whistle' });
-}
-
-export function restartMatch(world) {
-  world.score = { azure: 0, coral: 0 };
-  world.shots = { azure: 0, coral: 0 };
-  world.passes = { azure: 0, completed: 0 };
-  world.tackles = { azure: 0 };
-  world.momentum = 0;
-  world.powerReady = false;
-  world.half = 1;
-  world.clock = 0;
-  world.attackDir = { azure: 1, coral: -1 };
-  world.scorer = null;
-  world.winner = null;
-  resetPositions(world, 'azure');
-  world.phase = 'play';
-  world.phaseT = 0;
-  world.events.push({ type: 'whistle' });
-}
-
-/** Which title-screen weather card (if any) sits at logical point (x, y). */
-function weatherCardAt(x, y) {
-  const keys = ['day', 'dusk', 'night'];
-  for (let i = 0; i < 3; i += 1) {
-    const cx = PITCH.width / 2 - 300 + i * 205;
-    if (x >= cx && x <= cx + 190 && y >= 232 && y <= 328) return keys[i];
-  }
-  return null;
-}
-
-/** Which half-time tactic card (if any) sits at logical point (x, y). */
-function tacticCardAt(x, y) {
-  const keys = ['attack', 'balanced', 'defend'];
-  for (let i = 0; i < 3; i += 1) {
-    const cx = PITCH.width / 2 - 300 + i * 205;
-    if (x >= cx && x <= cx + 190 && y >= 262 && y <= 358) return keys[i];
-  }
-  return null;
-}
-
-/** One fixed step of the match. `input` is the Input (or a fake one). */
-export function stepWorld(world, dt, input) {
-  world.phaseT += dt;
-  if (world.shake > 0) world.shake = Math.max(0, world.shake - dt);
-  switch (world.phase) {
-    case 'title': {
-      if (input) {
-        // Weather pick on the title screen: a click on a card picks it,
-        // a click anywhere else (or Enter) kicks off.
-        if (input.mouse.clicked) {
-          const card = weatherCardAt(input.mouse.clickX, input.mouse.clickY);
-          if (card) {
-            world.weatherPick = card;
-          } else {
-            world.weather = world.weatherPick;
-            restartMatch(world);
-          }
-        }
-        if (input.hit('1')) world.weatherPick = 'day';
-        if (input.hit('2')) world.weatherPick = 'dusk';
-        if (input.hit('3')) world.weatherPick = 'night';
-        if (input.hit('enter', ' ')) {
-          world.weather = world.weatherPick;
-          restartMatch(world);
-        }
-      }
-      // Idle attract mode: the ball sits at centre, players hold shape.
-      return;
-    }
-    case 'halftime': {
-      if (input) {
-        // A click on a tactic card picks it; Enter (or a click elsewhere)
-        // starts the second half.
-        if (input.mouse.clicked) {
-          const card = tacticCardAt(input.mouse.clickX, input.mouse.clickY);
-          if (card) world.tactics.azure = card;
-          else startSecondHalf(world);
-        }
-        if (input.hit('1')) world.tactics.azure = 'attack';
-        if (input.hit('2')) world.tactics.azure = 'balanced';
-        if (input.hit('3')) world.tactics.azure = 'defend';
-        if (input.hit('enter', ' ')) startSecondHalf(world);
-      }
-      return;
-    }
-    case 'fulltime': {
-      if (input && (input.hit('r') || input.hit('enter', ' ') || input.mouse.clicked)) {
-        world.phase = 'title';
-        world.phaseT = 0;
-      }
-      return;
-    }
-    case 'goal': {
-      if (world.phaseT > 2.6) {
-        resetPositions(world, world._kickoffTeam || 'azure');
-        world.phase = 'play';
-        world.phaseT = 0;
-      }
-      return;
-    }
-    case 'play':
-      break;
-    default:
-      return;
-  }
-
-  if (world.kickoffFreeze > 0) world.kickoffFreeze -= dt;
-  world.clock += dt;
-
-  // The human's player first, then the AI for everyone else.
-  if (input) humanThink(world, dt, input);
-  updateAI(world, dt);
-
-  // Traps for AI players standing on a loose ball. A trap that collects a
-  // teammate's pass, or intercepts an opponent's, feeds the momentum meter.
-  const ball = world.ball;
-  if (ball.owner === null) {
-    const prevTouch = ball.lastTouch;
-    for (const p of world.players) {
-      if (p.controlled) continue;
-      if (tryTrap(ball, p)) {
-        if (p.team === 'azure') {
-          if (prevTouch && prevTouch.team === 'azure' && prevTouch !== p) {
-            world.passes.completed += 1;
-            world.momentum = Math.min(100, world.momentum + 12);
-          } else if (prevTouch && prevTouch.team === 'coral') {
-            world.momentum = Math.min(100, world.momentum + 6);
-          }
-          setControlled(world, p);
-        }
-        world.events.push({ type: 'trap', by: p });
-        break;
-      }
+/** Shoulder challenges: stand on the carrier long enough and the ball is yours. */
+function resolveTackles(state, dt) {
+  const ball = state.ball;
+  if (!ball.owner) return;
+  const carrier = ball.owner;
+  let nearest = null;
+  let nearestD = 1e9;
+  for (const p of state.players) {
+    if (p.team === carrier.team) continue;
+    const d = dist(p.x, p.y, carrier.x, carrier.y);
+    if (d < nearestD) {
+      nearestD = d;
+      nearest = p;
     }
   }
-
-  // Auto-switch: the controlled player should be the one nearest the ball.
-  if (ball.owner && ball.owner.team === 'azure' && ball.owner !== world.controlled && ball.owner.role !== 'GK') {
-    setControlled(world, ball.owner);
-  }
-  if (ball.owner === null) {
-    world.looseTimer += dt;
-    if (world.looseTimer > 0.6) {
-      const next = nearestAzureOutfield(world);
-      if (next && next !== world.controlled) setControlled(world, next);
-      world.looseTimer = 0;
+  // Shoulder challenges need to reach past the pack's separation distance.
+  if (nearest && nearestD < 34) {
+    carrier.pressure += dt;
+    if (carrier.pressure > 0.35 && state.rng() < dt * 2.4) {
+      carrier.pressure = 0;
+      if (nearest.team === 0) {
+        addMomentum(state, MOMENTUM_TACKLE);
+        state.stats.tackles++;
+      }
+      gainPossession(state, nearest);
+      sfx(state, 'thud');
     }
   } else {
-    world.looseTimer = 0;
+    carrier.pressure = Math.max(0, carrier.pressure - dt * 2);
   }
+}
 
-  const result = stepBall(ball, dt,
-    () => world.events.push({ type: 'post' }),
-    () => world.events.push({ type: 'bounce' }));
-  if (result === 'goal-left' || result === 'goal-right') {
-    goalScored(world, result);
+/**
+ * One frame of the match. `input` carries the human's intents for this frame;
+ * the harness passes an empty one and lets both teams play themselves.
+ */
+export function stepMatch(state, input, dt) {
+  state.time += dt;
+  state.shake = Math.max(0, state.shake - dt * 26);
+  state.flash = Math.max(0, state.flash - dt * 1.4);
+  state.crowdExcite = Math.max(0.12, state.crowdExcite - dt * 0.25);
+  if (state.messageTimer > 0) {
+    state.messageTimer -= dt;
+    if (state.messageTimer <= 0) state.message = '';
+  }
+  updateConfetti(state, dt);
+
+  if (state.phase === 'goal') {
+    state.goalTimer -= dt;
+    // The ball settles in the net while the crowd celebrates.
+    const ball = state.ball;
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    ball.vx *= Math.max(0, 1 - 2 * dt);
+    ball.vy *= Math.max(0, 1 - 2 * dt);
+    if (state.goalTimer <= 0) {
+      startKickoff(state, state.lastScorer === 0 ? 1 : 0);
+      state.phase = 'play';
+    }
     return;
   }
 
-  // Momentum decays slowly; a full meter arms the Thunder Shot.
-  if (!world.powerReady) {
-    world.momentum = Math.max(0, world.momentum - 1.1 * dt);
-    if (world.momentum >= 100) {
-      world.powerReady = true;
-      world.events.push({ type: 'power' });
+  if (state.phase === 'halftime') {
+    state.halftimeTimer += dt;
+    if (input.tactic) setTactic(state, input.tactic);
+    if (state.autoPlay && state.halftimeTimer > 1.2) {
+      setTactic(state, 'balanced');
+      startSecondHalf(state);
+    } else if (input.confirm) {
+      startSecondHalf(state);
+    }
+    return;
+  }
+
+  if (state.phase !== 'play') return;
+
+  state.clock += dt;
+  state.momentum = Math.max(0, state.momentum - dt * 1.5);
+  state.thunderArmed = state.momentum >= 100;
+
+  const controlled = state.players.find((p) => p.id === state.controlledId);
+  const ball = state.ball;
+
+  if (input.switchPressed) cycleControlled(state);
+
+  // Hold Space to charge a shot; release to let it fly.
+  if (ball.owner === controlled) {
+    if (input.chargeHeld) {
+      state.charging = true;
+      state.shotCharge = Math.min(1, state.shotCharge + dt / 0.9);
+    } else if (state.charging) {
+      doShoot(state, controlled, state.shotCharge);
+      state.charging = false;
+      state.shotCharge = 0;
+    } else {
+      state.shotCharge = 0;
+    }
+  } else {
+    state.charging = false;
+    state.shotCharge = 0;
+  }
+
+  for (const p of state.players) {
+    const isControlled = p === controlled && !state.autoPlay;
+    let intent;
+    if (isControlled) {
+      intent = { mx: input.mx ?? 0, my: input.my ?? 0, shoot: false, pass: false, chip: false };
+      const wantSprint = !!input.sprint && p.stamina > 1 && Math.hypot(intent.mx, intent.my) > 0.1;
+      p.sprinting = wantSprint;
+      if (wantSprint) p.stamina = Math.max(0, p.stamina - 32 * dt);
+      else p.stamina = Math.min(100, p.stamina + 13 * dt);
+    } else {
+      intent = decideAi(state, p, dt);
+      p.sprinting = false;
+      p.stamina = Math.min(100, p.stamina + 10 * dt);
+    }
+    let speed = p.role === 'GK' ? 275 : 252;
+    if (ball.owner === p) speed *= 0.88;
+    if (p.sprinting) speed *= 1.32;
+    drivePlayer(p, intent.mx, intent.my, speed, dt);
+
+    if (ball.owner === p) {
+      if (intent.shoot) doShoot(state, p, intent.shootPower);
+      else if (intent.pass) doPass(state, p);
+      else if (intent.chip) doChip(state, p);
     }
   }
 
-  if (world.clock >= HALF_SECONDS) endHalf(world);
-}
+  // The human's one-frame actions.
+  if (controlled && ball.owner === controlled) {
+    if (input.passPressed) doPass(state, controlled);
+    else if (input.chipPressed) doChip(state, controlled);
+    else if (input.mouseClick) {
+      const click = input.mouseClick;
+      const target = goalTarget(0, state.half);
+      if (dist(click.x, click.y, target.x, target.y) < 200) {
+        doShoot(state, controlled, 0.8, { x: click.x, y: click.y });
+      } else {
+        doPass(state, controlled, click.x, click.y);
+      }
+    }
+  } else if (input.mouseClick && ball.owner && ball.owner.team === 0) {
+    // Clicking while a teammate has it: pass toward the spot.
+    doPass(state, ball.owner, input.mouseClick.x, input.mouseClick.y);
+  }
 
-/** Match clock as "12'" plus the half, for the scoreboard. */
-export function clockText(world) {
-  const minutes = Math.floor((world.clock / HALF_SECONDS) * HALF_MINUTES) + (world.half - 1) * HALF_MINUTES;
-  return `${minutes}'`;
+  separatePlayers(state.players);
+  resolveTackles(state, dt);
+  resolveBall(state, dt);
+
+  if (state.clock >= HALF_SECONDS) {
+    if (state.half === 1) {
+      state.phase = 'halftime';
+      state.halftimeTimer = 0;
+      state.message = 'HALF TIME';
+      state.messageTimer = 3;
+      sfx(state, 'whistle');
+    } else {
+      state.phase = 'fulltime';
+      state.message = 'FULL TIME';
+      state.crowdExcite = 0.8;
+      sfx(state, 'whistle');
+    }
+  }
 }

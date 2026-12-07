@@ -1,139 +1,129 @@
-// Pocket Cup — the screenshot scenes behind ?shot=start|play|goal|end.
-// Each one plays the real rules forward from a fresh world for a fixed
-// number of steps, steered by a simple autopilot that chases the ball and
-// shoots when it is close, so the frame is what a real match looks like and
-// the same seed always gives the same frame.
-import { PITCH, STEP } from './config.js';
-import { dist } from './random.js';
-import { makeRng } from './random.js';
-import { restartMatch, startSecondHalf } from './world.js';
-import { celebrate } from './render.js';
+// Pocket Cup — staged scenes for the screenshots. Each shot builds a
+// deterministic moment from the seeded match: title, mid-match, goal and
+// full time. Nothing here runs the clock, so the frame is identical every
+// time the same URL is opened.
 
-const PLAY_SECONDS = 26;
-const GOAL_LIMIT_SECONDS = 420;
-const END_LIMIT_SECONDS = 600;
-const CHARGE_STEPS = 34;
+import { GOAL_HALF, PITCH } from './config.js';
+import { clamp, range } from './random.js';
+import { goalCenterY } from './physics.js';
+import { formationAnchor } from './ai.js';
+import { startKickoff } from './world.js';
 
-/** Keys the autopilot holds this step, driving the same Input a human uses. */
-function autopilotKeys(world, state) {
-  const p = world.controlled;
-  const ball = world.ball;
-  if (!p) return [];
-  if (ball.owner === p) {
-    const dir = world.attackDir[p.team];
-    const gx = dir === 1 ? PITCH.width - PITCH.margin : PITCH.margin;
-    const gy = PITCH.height / 2;
-    const dGoal = dist(p.x, p.y, gx, gy);
-    if (dGoal < 250) {
-      if (state.charge < CHARGE_STEPS) {
-        state.charge += 1;
-        return [' '];
-      }
-      state.charge = 0;
-      return []; // let go of Space: the charged shot flies
-    }
-    return keysToward(p, gx, gy, 260);
-  }
-  return keysToward(p, ball.x, ball.y, 240);
-}
-
-function keysToward(p, tx, ty, sprintBeyond) {
-  const keys = [];
-  const dx = tx - p.x;
-  const dy = ty - p.y;
-  if (dx > 14) keys.push('d');
-  else if (dx < -14) keys.push('a');
-  if (dy > 14) keys.push('s');
-  else if (dy < -14) keys.push('w');
-  if (Math.hypot(dx, dy) > sprintBeyond) keys.push('shift');
-  return keys;
-}
-
-/** Step the world with the autopilot driving the controlled player. */
-function autoStep(world, input, state, stepFn) {
-  input.drive(autopilotKeys(world, state));
-  stepFn(world, STEP, input);
-  input.endFrame();
-}
-
-/** Force a goal when the autopilot could not score one on its own. */
-function forceGoal(world, input, stepFn) {
-  const dir = world.attackDir.azure;
-  const gx = dir === 1 ? PITCH.width - PITCH.margin : PITCH.margin;
-  const ball = world.ball;
-  ball.owner = null;
-  ball.x = gx - dir * 210;
-  ball.y = PITCH.height / 2 + 20;
-  ball.vx = dir * 700;
-  ball.vy = -40;
-  ball.lastTouch = world.controlled;
-  for (let i = 0; i < 240; i += 1) {
-    stepFn(world, STEP, input);
-    if (world.phase === 'goal') break;
+/** Scatter the players around their anchors so a scene reads as mid-play. */
+function scatter(state, spread) {
+  for (const p of state.players) {
+    const a = formationAnchor(state, p);
+    p.x = clamp(a.x + range(state.rng, -spread, spread), PITCH.x + 20, PITCH.x + PITCH.w - 20);
+    p.y = clamp(a.y + range(state.rng, -spread, spread), PITCH.y + 20, PITCH.y + PITCH.h - 20);
+    p.vx = range(state.rng, -40, 40);
+    p.vy = range(state.rng, -40, 40);
+    const sp = Math.hypot(p.vx, p.vy) || 1;
+    p.dirX = p.vx / sp;
+    p.dirY = p.vy / sp;
   }
 }
 
-/**
- * Set `world` to the named scene (start, play, goal or end; any other name
- * is start) and freeze it there for the screenshot.
- */
-export function stageShot(name, world, input, stepFn) {
-  const state = { charge: 0 };
-  if (name === 'play') {
-    world.weather = world.weatherPick;
-    restartMatch(world);
-    for (let i = 0; i < PLAY_SECONDS / STEP; i += 1) {
-      autoStep(world, input, state, stepFn);
-      if (world.phase !== 'play') break;
-    }
+function burstAt(state, x, y) {
+  const colors = ['#ffd166', '#ef476f', '#06d6a0', '#118ab2', '#ff9f1c', '#f4f6ff'];
+  for (let i = 0; i < 90; i++) {
+    state.confetti.push({
+      x: x + range(state.rng, -160, 160),
+      y: y + range(state.rng, -140, 40),
+      vx: range(state.rng, -60, 60),
+      vy: range(state.rng, -40, 40),
+      rot: range(state.rng, 0, 6.28),
+      vr: range(state.rng, -9, 9),
+      c: colors[i % colors.length],
+      size: range(state.rng, 5, 10),
+      life: 2.5,
+    });
+  }
+}
+
+export function applyShot(state, shot, weather) {
+  state.weather = weather;
+  const rng = state.rng;
+  if (shot === 'start') {
+    state.phase = 'title';
+    state.half = 1;
+    state.clock = 0;
+    state.score = { home: 0, away: 0 };
+    state.momentum = 0;
+    startKickoff(state, 0);
     return;
   }
-  if (name === 'goal') {
-    world.weather = world.weatherPick;
-    restartMatch(world);
-    let scored = false;
-    for (let attempt = 0; attempt < 3 && !scored; attempt += 1) {
-      for (let i = 0; i < GOAL_LIMIT_SECONDS / STEP; i += 1) {
-        if (world.phase === 'halftime') {
-          world.tactics.azure = 'attack';
-          startSecondHalf(world);
-          continue;
-        }
-        if (world.phase === 'fulltime') break;
-        autoStep(world, input, state, stepFn);
-        if (world.phase === 'goal') {
-          scored = true;
-          break;
-        }
-      }
-      // No goal in the whole match: start over with a fresh roll.
-      if (!scored && world.phase !== 'goal') {
-        world.rng = makeRng(world.seed + attempt + 11);
-        restartMatch(world);
-      }
-    }
-    if (!scored && world.phase === 'play') forceGoal(world, input, stepFn);
-    // Let the celebration run a beat so the banner and confetti show.
-    if (world.phase === 'goal') {
-      celebrate(world.ball.x, world.ball.y, world.banner ? world.banner.team : 'azure');
-      world.phaseT = 1.1;
-      for (let i = 0; i < 30; i += 1) stepFn(world, 0, input);
-    }
+  if (shot === 'play') {
+    state.phase = 'play';
+    state.half = 1;
+    state.clock = 41;
+    state.score = { home: 1, away: 0 };
+    state.momentum = 64;
+    state.time = 12.5;
+    scatter(state, 90);
+    // Azure's number 9 carries the ball through midfield.
+    const carrier = state.players[3];
+    carrier.x = PITCH.x + PITCH.w / 2 - 40;
+    carrier.y = goalCenterY() + 30;
+    carrier.dirX = 1;
+    carrier.dirY = 0;
+    state.ball.owner = carrier;
+    state.ball.x = carrier.x + 18;
+    state.ball.y = carrier.y;
+    state.ball.z = 0;
+    state.controlledId = 3;
     return;
   }
-  if (name === 'end') {
-    world.weather = world.weatherPick;
-    restartMatch(world);
-    for (let i = 0; i < END_LIMIT_SECONDS / STEP; i += 1) {
-      if (world.phase === 'halftime') {
-        world.tactics.azure = 'attack';
-        startSecondHalf(world);
-        continue;
-      }
-      if (world.phase === 'fulltime') break;
-      autoStep(world, input, state, stepFn);
-    }
+  if (shot === 'goal') {
+    state.phase = 'goal';
+    state.half = 1;
+    state.clock = 58;
+    state.score = { home: 2, away: 1 };
+    state.momentum = 100;
+    state.thunderArmed = true;
+    state.time = 0.6;
+    state.goalTimer = 2.2;
+    state.message = 'GOAL!';
+    state.messageTimer = 2.2;
+    state.crowdExcite = 1;
+    state.lastScorer = 0;
+    scatter(state, 70);
+    // The scorer wheels away by the right goal; the keeper is beaten on the turf.
+    const scorer = state.players[3];
+    scorer.x = PITCH.x + PITCH.w - 120;
+    scorer.y = goalCenterY() - 90;
+    const keeper = state.players[5];
+    keeper.x = PITCH.x + PITCH.w - 36;
+    keeper.y = goalCenterY() + 52;
+    state.ball.owner = null;
+    state.ball.x = PITCH.x + PITCH.w + 12;
+    state.ball.y = goalCenterY() + 8;
+    state.ball.z = 12;
+    state.ball.vx = 40;
+    state.ball.vy = 0;
+    state.ball.vz = 0;
+    burstAt(state, PITCH.x + PITCH.w - 60, goalCenterY());
     return;
   }
-  // start: the title screen, players on their kickoff spots.
+  if (shot === 'end') {
+    state.phase = 'fulltime';
+    state.half = 2;
+    state.clock = 75;
+    state.score = { home: 3, away: 2 };
+    state.momentum = 35;
+    state.time = 3;
+    state.crowdExcite = 0.7;
+    state.stats = { shots: 14, passes: 31, tackles: 9, interceptions: 4, parries: 3, shotsByTeam: [9, 5] };
+    scatter(state, 60);
+    state.ball.owner = null;
+    state.ball.x = PITCH.x + PITCH.w / 2;
+    state.ball.y = goalCenterY();
+    state.ball.z = 0;
+    state.ball.vx = 0;
+    state.ball.vy = 0;
+    state.ball.vz = 0;
+    return;
+  }
+  // Unknown shot: fall back to the title screen.
+  state.phase = 'title';
+  startKickoff(state, 0);
 }

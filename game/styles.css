@@ -1,0 +1,36 @@
+/* Pocket Cup — the page around the canvas: Apple-clean, light, out of the way. */
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #f5f5f7;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+}
+
+body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.stage {
+  line-height: 0;
+}
+
+#game {
+  display: block;
+  border-radius: 18px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.1);
+  touch-action: none;
+  cursor: pointer;
+  background: #7ec8f7;
+}
+
+#status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
